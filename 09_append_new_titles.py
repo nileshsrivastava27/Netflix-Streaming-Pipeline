@@ -4,16 +4,15 @@
 # environment_version = "6"
 # ///
 # MAGIC %md
-# MAGIC Append new title records to the streaming source
+# MAGIC Append new records to the source CSV files
 # MAGIC
-# MAGIC Each run writes one new CSV of made-up sample titles into `raw/` on the volume, next to netflix_titles.csv.
-# MAGIC The next run of notebook 01 (Auto Loader) loads only that file into bronze.
+# MAGIC Each run adds made-up sample titles to netflix_titles.csv on the volume, and matching rows to netflix_cast.csv,
+# MAGIC netflix_category.csv, netflix_countries.csv and netflix_directors.csv. Existing rows are kept as they are.
 # MAGIC
-# MAGIC New records go in a new file because Auto Loader processes each file once: rows added to netflix_titles.csv
-# MAGIC itself after its first load would not be picked up reliably.
+# MAGIC This notebook only changes the CSV files. The next run of the pipeline loads the new rows into the tables:
+# MAGIC notebook 01 for titles, notebook 00 for the four lookup tables.
 # MAGIC
-# MAGIC It also adds matching cast, category, country and director rows to the four bronze lookup tables.
-# MAGIC Those tables are created by notebook 08, so run that one first.
+# MAGIC Before the first change, each original file is copied to `backup/` on the volume. That copy is never overwritten.
 
 # COMMAND ----------
 
@@ -23,108 +22,118 @@ assert num_records > 0, "num_records must be at least 1"
 
 volume_path = "/Volumes/netflix/streaming_b/vol_ext_net"
 raw_path = f"{volume_path}/raw"
+backup_path = f"{volume_path}/backup"
 dbutils.fs.mkdirs(raw_path)
+dbutils.fs.mkdirs(backup_path)
+
+# Expected columns of each source file, in order
+columns = {
+    "netflix_cast": ["cast", "show_id"],
+    "netflix_category": ["listed_in", "show_id"],
+    "netflix_countries": ["country", "show_id"],
+    "netflix_directors": ["director", "show_id"],
+    "netflix_titles": ["duration_minutes", "duration_seasons", "type", "title", "date_added",
+                       "release_year", "rating", "description", "show_id"],
+}
 
 # COMMAND ----------
 
-# DBTITLE 1,Find the next free show_id
-# Sample ids start at 90,000,000, above every id in the original file, so they never collide and are easy to filter out.
-# Read them from raw/ rather than bronze: raw/ also has files the stream hasn't loaded yet.
+# DBTITLE 1,Read the source files and find the next free show_id
+import csv
+import io
+
+# Sample ids start at 90,000,000, above every id in the original files, so they never collide and are easy to filter out
 FIRST_SAMPLE_ID = 90_000_000
 INT_MAX = 2_147_483_647  # the lookup tables store show_id as INT
 
-last_id = None
-if dbutils.fs.ls(raw_path):
-    last_id = (
-        spark.read.option("header", True).csv(raw_path)
-        .selectExpr("try_cast(show_id AS BIGINT) AS show_id")
-        .filter(f"show_id BETWEEN {FIRST_SAMPLE_ID} AND {INT_MAX}")
-        .agg({"show_id": "max"})
-        .first()[0]
-    )
-next_id = FIRST_SAMPLE_ID if last_id is None else last_id + 1
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def sample_ids(content):
+    rows = csv.DictReader(io.StringIO(content.decode("utf-8-sig"), newline=""))
+    ids = (int(r["show_id"]) for r in rows if (r["show_id"] or "").isdecimal())
+    return [i for i in ids if FIRST_SAMPLE_ID <= i <= INT_MAX]
+
+
+originals = {}
+for name, expected in columns.items():
+    originals[name] = read_bytes(f"{volume_path}/{name}.csv")
+    header = next(csv.reader(io.StringIO(originals[name].decode("utf-8-sig"), newline="")))
+    assert header == expected, f"{name}.csv has unexpected columns: {header}"
+
+# raw/ counts too: it can hold sample titles that never went into netflix_titles.csv
+raw_files = [read_bytes(f"{raw_path}/{f.name}") for f in dbutils.fs.ls(raw_path) if f.name.endswith(".csv")]
+used_ids = [i for content in [*originals.values(), *raw_files] for i in sample_ids(content)]
+next_id = max(used_ids, default=FIRST_SAMPLE_ID - 1) + 1
 print("First new show_id:", next_id)
 
 # COMMAND ----------
 
 # DBTITLE 1,Generate the new records
-import csv
-import io
 import random
 from datetime import datetime, timezone
 
-# Same columns, in the same order, as netflix_titles.csv
-columns = ["duration_minutes", "duration_seasons", "type", "title", "date_added",
-           "release_year", "rating", "description", "show_id"]
 ratings = ["TV-MA", "TV-14", "TV-PG", "R", "PG-13", "PG", "TV-Y7", "TV-G"]
 adjectives = ["Midnight", "Silent", "Golden", "Broken", "Hidden", "Electric", "Distant", "Crimson"]
 nouns = ["Harbor", "Kingdom", "Signal", "Garden", "Highway", "Mirror", "Orchestra", "Winter"]
-
-now = datetime.now(timezone.utc)
-rows = []
-for show_id in range(next_id, next_id + num_records):
-    is_movie = random.random() < 0.7  # about the same movie/TV mix as the original file
-    rows.append({
-        "duration_minutes": random.randint(70, 180) if is_movie else "",
-        "duration_seasons": "" if is_movie else random.randint(1, 8),
-        "type": "Movie" if is_movie else "TV Show",
-        "title": f"{random.choice(adjectives)} {random.choice(nouns)} (Sample {show_id})",
-        "date_added": f"{now.month}/{now.day}/{now.year}",
-        "release_year": random.randint(now.year - 10, now.year),
-        "rating": random.choice(ratings),
-        "description": "Generated sample record, not a real Netflix title.",
-        "show_id": show_id,
-    })
-
-# COMMAND ----------
-
-# DBTITLE 1,Write one new file into raw/
-buffer = io.StringIO()
-writer = csv.DictWriter(buffer, fieldnames=columns, lineterminator="\n")
-writer.writeheader()
-writer.writerows(rows)
-
-new_file = f"{raw_path}/netflix_titles_{now:%Y%m%d_%H%M%S}.csv"
-# overwrite=False: never replace a file the stream may already have loaded
-dbutils.fs.put(new_file, buffer.getvalue(), overwrite=False)
-print(f"Wrote {num_records} records to {new_file}")
-
-# COMMAND ----------
-
-# DBTITLE 1,Add matching lookup rows
-# These go straight into the bronze lookup tables, which notebook 03 copies to silver. Notebook 08 reads the lookup
-# CSVs only when it first creates the tables, so new CSV files would never reach them.
-#
-# Covers every sample title in raw/ that a table has no rows for, not just this run's. So if a run stops halfway,
-# or notebook 08 recreates a table, the next run fills the gap without adding duplicates.
-from pyspark.sql.functions import col
-
 movie_categories = ["International Movies", "Dramas", "Comedies", "Action & Adventure", "Thrillers", "Documentaries"]
 tv_categories = ["International TV Shows", "TV Dramas", "TV Comedies", "Crime TV Shows", "Docuseries", "Reality TV"]
 countries = ["United States", "India", "United Kingdom", "Canada", "France", "Japan", "Spain", "South Korea"]
 
-# table name -> (value column, function returning the values for one title)
-lookups = {
-    "netflix_cast": ("cast", lambda type_: [f"Sample Actor {n}" for n in random.sample(range(1, 101), random.randint(2, 5))]),
-    "netflix_category": ("listed_in", lambda type_: random.sample(movie_categories if type_ == "Movie" else tv_categories, random.randint(1, 3))),
-    "netflix_countries": ("country", lambda type_: random.sample(countries, random.randint(1, 2))),
-    "netflix_directors": ("director", lambda type_: [f"Sample Director {random.randint(1, 30)}"]),
-}
+now = datetime.now(timezone.utc)
+new_rows = {name: [] for name in columns}
+for show_id in range(next_id, next_id + num_records):
+    is_movie = random.random() < 0.7  # about the same movie/TV mix as the original file
+    new_rows["netflix_titles"].append([
+        random.randint(70, 180) if is_movie else "",
+        "" if is_movie else random.randint(1, 8),
+        "Movie" if is_movie else "TV Show",
+        f"{random.choice(adjectives)} {random.choice(nouns)} (Sample {show_id})",
+        f"{now.month}/{now.day}/{now.year}",
+        random.randint(now.year - 10, now.year),
+        random.choice(ratings),
+        "Generated sample record, not a real Netflix title.",
+        show_id,
+    ])
+    for n in random.sample(range(1, 101), random.randint(2, 5)):
+        new_rows["netflix_cast"].append([f"Sample Actor {n}", show_id])
+    for category in random.sample(movie_categories if is_movie else tv_categories, random.randint(1, 3)):
+        new_rows["netflix_category"].append([category, show_id])
+    for country in random.sample(countries, random.randint(1, 2)):
+        new_rows["netflix_countries"].append([country, show_id])
+    new_rows["netflix_directors"].append([f"Sample Director {random.randint(1, 30)}", show_id])
 
-sample_titles = (
-    spark.read.option("header", True).csv(raw_path)
-    .selectExpr("try_cast(show_id AS BIGINT) AS show_id", "type")
-    .filter(f"show_id BETWEEN {FIRST_SAMPLE_ID} AND {INT_MAX}")
-)
+# COMMAND ----------
 
-for name, (value_column, make_values) in lookups.items():
-    table = f"netflix.streaming_b.{name}"
-    done = spark.table(table).selectExpr("try_cast(show_id AS BIGINT) AS show_id").distinct()
-    missing = sample_titles.join(done, "show_id", "left_anti").collect()
-    new_rows = [(value, t.show_id) for t in missing for value in make_values(t.type)]
-    if new_rows:
-        id_type = spark.table(table).schema["show_id"].dataType
-        spark.createDataFrame(new_rows, f"`{value_column}` STRING, show_id BIGINT")\
-            .withColumn("show_id", col("show_id").cast(id_type))\
-            .write.mode("append").saveAsTable(table)
-    print(f"{table}: added {len(new_rows)} rows for {len(missing)} titles")
+# DBTITLE 1,Update the CSV files
+def write_bytes(path, content):
+    with open(path, "wb") as f:
+        f.write(content)
+    assert read_bytes(path) == content, f"{path} was not written completely"
+
+
+def append_rows(name, rows):
+    path = f"{volume_path}/{name}.csv"
+    backup = f"{backup_path}/{name}.csv"
+    original = originals[name]
+    if not any(f.name == f"{name}.csv" for f in dbutils.fs.ls(backup_path)):
+        write_bytes(backup, original)
+
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="\r\n").writerows(rows)  # the source files use Windows line endings
+    separator = b"" if original.endswith(b"\n") else b"\r\n"
+    # Volumes don't support appending to a file in place, so write the old content plus the new rows
+    try:
+        write_bytes(path, original + separator + buffer.getvalue().encode("utf-8"))
+    except Exception:
+        write_bytes(path, original)  # put the previous version back
+        raise
+    print(f"{name}.csv: added {len(rows)} rows")
+
+
+# Titles go last (see the order of `columns`), so a run that stops halfway never leaves a title without its lookup rows
+for name in columns:
+    append_rows(name, new_rows[name])

@@ -51,3 +51,30 @@ for t in tables:
 for t in tables:
     n = spark.read.option("header", True).csv(f"{bronze}/{t}").count()
     print(t, n)
+
+# COMMAND ----------
+
+# DBTITLE 1,Add new lookup rows to the bronze tables
+# Notebook 08 fills the bronze lookup tables only when it creates them. After that, this cell adds the rows of every
+# show_id a table doesn't have yet. On the very first run the tables don't exist, and notebook 08 loads everything.
+value_columns = {
+    "netflix_cast": "cast",
+    "netflix_category": "listed_in",
+    "netflix_countries": "country",
+    "netflix_directors": "director",
+}
+
+for t, value_column in value_columns.items():
+    table = f"netflix.streaming_b.{t}"
+    if not spark.catalog.tableExists(table):
+        print(f"{table} doesn't exist yet; notebook 08 creates and fills it")
+        continue
+    existing = spark.table(table)
+    id_type = existing.schema["show_id"].dataType.simpleString()
+    before = existing.count()
+    spark.read.option("header", True).schema(f"`{value_column}` STRING, show_id {id_type}").csv(f"{bronze}/{t}")\
+        .filter("show_id IS NOT NULL")\
+        .join(existing.select("show_id").distinct(), "show_id", "left_anti")\
+        .select(value_column, "show_id")\
+        .write.mode("append").saveAsTable(table)
+    print(f"{table}: added {spark.table(table).count() - before} rows")
