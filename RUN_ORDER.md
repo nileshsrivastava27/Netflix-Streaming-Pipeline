@@ -10,6 +10,7 @@ Everything runs on Databricks with Unity Catalog. The file numbers are not the r
 | 4 | `02_lookup_array.py`, `03_silver_lookup_tables.py` | Databricks Job 1 |
 | 5 | `04_weekday_schedule.py`, `05_silver_titles_transformations.py`, `06_weekday_number.py` | Databricks Job 2 |
 | 6 | `07_dlt_gold.py` | Declarative pipeline (formerly DLT) |
+| Later, to add new titles | `09_append_new_titles.py` | Its own Databricks job, then repeat 3 to 6 |
 
 ## Before you start
 - These must already exist, because no notebook creates them: the catalog `netflix`, the schemas `netflix.streaming_b` (bronze) and `netflix.streaming_s` (silver), and the volume `netflix.streaming_b.vol_ext_net`.
@@ -24,7 +25,7 @@ Creates the bronze and silver tables. The 4 bronze lookup tables are filled from
 
 ## Step 3. `01_autoloader_raw_to_bronze.py`
 Copies `netflix_titles.csv` into `raw/` inside the volume if it isn't there yet, then loads it into `netflix.streaming_b.netflix_titles` with Auto Loader. The write uses an `availableNow` trigger, so it finishes on its own.
-- Keep `netflix_titles.csv` the only file in `raw/`. The notebook stops with an error if it finds anything else there.
+- Keep only titles files in `raw/`: `netflix_titles.csv` and the `netflix_titles_<timestamp>.csv` files that `09` adds. The notebook stops with an error if it finds a file whose name doesn't match `netflix_titles*.csv`.
 - Files that were already loaded are skipped on later runs.
 
 ## Step 4. Databricks Job 1: silver lookup tables
@@ -45,3 +46,10 @@ Steps 4 and 5 don't depend on each other. Both have to finish before step 6.
 Create a pipeline that uses `07_dlt_gold.py` as its source, and choose the catalog and schema for the gold tables in the pipeline settings. Don't run it as a regular notebook, because `pyspark.pipelines` only works inside a pipeline.
 
 It creates `gold_netflixdirectors`, `gold_netflixcast`, `gold_netflixcountries`, `gold_netflixcategory` and `gold_netflixtitles`, plus two intermediate views, `gold_stg_netflixtitles` and `gold_trns_netflixtitles`.
+
+## Adding new titles: `09_append_new_titles.py`
+Run this whenever you want new records to flow through the pipeline. Steps 1 and 2 must have been run once before.
+- It writes one new file of generated sample titles to `raw/`. The parameter `num_records` sets how many (default 20). Their `show_id` values start at 90,000,000.
+- It also adds matching rows to the 4 bronze lookup tables. If you drop and recreate one of those tables, the next run of `09` puts the sample rows back.
+- To create its job, add a **Notebook** task that points to `09_append_new_titles.py`. `jobs/append_new_titles_job.json` holds the same job for the Databricks CLI, with a daily schedule that starts paused.
+- Afterwards, repeat steps 3 to 6 to carry the new titles through to gold. Use `weekday = 7` in step 5.
