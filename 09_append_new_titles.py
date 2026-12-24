@@ -11,6 +11,9 @@
 # MAGIC
 # MAGIC New records go in a new file because Auto Loader processes each file once: rows added to netflix_titles.csv
 # MAGIC itself after its first load would not be picked up reliably.
+# MAGIC
+# MAGIC It also adds matching cast, category, country and director rows to the four bronze lookup tables.
+# MAGIC Those tables are created by notebook 08, so run that one first.
 
 # COMMAND ----------
 
@@ -85,3 +88,43 @@ new_file = f"{raw_path}/netflix_titles_{now:%Y%m%d_%H%M%S}.csv"
 # overwrite=False: never replace a file the stream may already have loaded
 dbutils.fs.put(new_file, buffer.getvalue(), overwrite=False)
 print(f"Wrote {num_records} records to {new_file}")
+
+# COMMAND ----------
+
+# DBTITLE 1,Add matching lookup rows
+# These go straight into the bronze lookup tables, which notebook 03 copies to silver. Notebook 08 reads the lookup
+# CSVs only when it first creates the tables, so new CSV files would never reach them.
+#
+# Covers every sample title in raw/ that a table has no rows for, not just this run's. So if a run stops halfway,
+# or notebook 08 recreates a table, the next run fills the gap without adding duplicates.
+from pyspark.sql.functions import col
+
+movie_categories = ["International Movies", "Dramas", "Comedies", "Action & Adventure", "Thrillers", "Documentaries"]
+tv_categories = ["International TV Shows", "TV Dramas", "TV Comedies", "Crime TV Shows", "Docuseries", "Reality TV"]
+countries = ["United States", "India", "United Kingdom", "Canada", "France", "Japan", "Spain", "South Korea"]
+
+# table name -> (value column, function returning the values for one title)
+lookups = {
+    "netflix_cast": ("cast", lambda type_: [f"Sample Actor {n}" for n in random.sample(range(1, 101), random.randint(2, 5))]),
+    "netflix_category": ("listed_in", lambda type_: random.sample(movie_categories if type_ == "Movie" else tv_categories, random.randint(1, 3))),
+    "netflix_countries": ("country", lambda type_: random.sample(countries, random.randint(1, 2))),
+    "netflix_directors": ("director", lambda type_: [f"Sample Director {random.randint(1, 30)}"]),
+}
+
+sample_titles = (
+    spark.read.option("header", True).csv(raw_path)
+    .selectExpr("try_cast(show_id AS BIGINT) AS show_id", "type")
+    .filter(f"show_id BETWEEN {FIRST_SAMPLE_ID} AND {INT_MAX}")
+)
+
+for name, (value_column, make_values) in lookups.items():
+    table = f"netflix.streaming_b.{name}"
+    done = spark.table(table).selectExpr("try_cast(show_id AS BIGINT) AS show_id").distinct()
+    missing = sample_titles.join(done, "show_id", "left_anti").collect()
+    new_rows = [(value, t.show_id) for t in missing for value in make_values(t.type)]
+    if new_rows:
+        id_type = spark.table(table).schema["show_id"].dataType
+        spark.createDataFrame(new_rows, f"`{value_column}` STRING, show_id BIGINT")\
+            .withColumn("show_id", col("show_id").cast(id_type))\
+            .write.mode("append").saveAsTable(table)
+    print(f"{table}: added {len(new_rows)} rows for {len(missing)} titles")
