@@ -12,6 +12,11 @@ Everything runs on Databricks with Unity Catalog. The file numbers are not the r
 | 6 | `07_dlt_gold.py` | Declarative pipeline (formerly DLT) |
 | Later, to add new titles | `09_append_new_titles.py` | Its own Databricks job, then repeat 1 and 3 to 6 |
 
+## Pipeline run
+<img width="1456" height="727" alt="Screenshot 2026-12-25 at 00 36 03" src="https://github.com/user-attachments/assets/b4e1e1a9-9588-48fd-9c04-430c872eff7a" />
+
+_Screenshot of an active pipeline run in Databricks, taken on 25 December 2026._
+
 ## Before you start
 - These must already exist, because no notebook creates them: the catalog `netflix`, the schemas `netflix.streaming_b` (bronze) and `netflix.streaming_s` (silver), and the volume `netflix.streaming_b.vol_ext_net`.
 - Upload all 5 CSVs to the top level of the volume, `/Volumes/netflix/streaming_b/vol_ext_net/`: `netflix_cast.csv`, `netflix_category.csv`, `netflix_countries.csv`, `netflix_directors.csv` and `netflix_titles.csv`.
@@ -56,4 +61,3 @@ Run this whenever you want new records to flow through the pipeline.
 - The first run copies each original CSV to `backup/` in the volume. To undo everything it added to the files, copy those back.
 - To create its job, add a **Notebook** task that points to `09_append_new_titles.py`. `jobs/append_new_titles_job.json` holds the same job for the Databricks CLI, with a daily schedule that starts paused.
 - Afterwards, repeat step 1 and steps 3 to 6 to carry the new rows through to gold. Use `weekday = 7` in step 5.
-<img width="1456" height="727" alt="Screenshot 2026-12-25 at 00 36 03" src="https://github.com/user-attachments/assets/b4e1e1a9-9588-48fd-9c04-430c872eff7a" />
